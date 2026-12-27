@@ -10,7 +10,7 @@ import {
   startScreenKeeper,
   stopScreenKeeper,
 } from './adbService.js';
-import { analyzeScreenAndGenerateReply, getCurrentModel } from './geminiService.js';
+import { analyzeScreen, getActiveModel, getActiveModelPool, getActiveProvider } from './aiService.js';
 import { speakText, cleanupTempAudio } from './ttsService.js';
 
 let isRunning = true;
@@ -41,12 +41,23 @@ function printBanner(deviceId) {
   console.log(chalk.bold.hex('#C084FC')('   🤖 Speak 앱 영어 대화 자동화 봇 (Speak-Auto)   '));
   console.log(chalk.bold.hex('#A78BFA')('=================================================='));
   console.log(chalk.cyan(`[디바이스] `) + chalk.white(`${deviceId}`));
-  console.log(chalk.cyan(`[활성모델] `) + chalk.yellow.bold(`${getCurrentModel()}`));
-  console.log(chalk.cyan(`[모델풀]   `) + chalk.white(`${config.geminiModels.join(', ')}`));
+  console.log(chalk.cyan(`[AI공급자] `) + chalk.green.bold(`${getActiveProvider()}`));
+  console.log(
+    chalk.cyan(`[분석모드] `) +
+      (config.useLocalOcr
+        ? chalk.yellow.bold(`로컬 Windows OCR + 텍스트 AI (이미지 503 우회)`)
+        : chalk.white(`비전 AI 직접 분석 (USE_LOCAL_OCR=false)`))
+  );
+  console.log(chalk.cyan(`[활성모델] `) + chalk.yellow.bold(`${getActiveModel()}`));
+  console.log(chalk.cyan(`[모델풀]   `) + chalk.white(`${getActiveModelPool().join(', ')}`));
   console.log(chalk.cyan(`[음성]     `) + chalk.white(`${config.ttsVoice}`));
+  console.log(
+    chalk.cyan(`[답변분량] `) +
+      chalk.white(`${config.replyMinSentences}~${config.replyMaxSentences}문장 (짧은 문장)`)
+  );
   console.log(chalk.cyan(`[폴링주기] `) + chalk.white(`${config.pollIntervalMs}ms`));
   console.log(chalk.cyan(`[발화대기] `) + chalk.white(`${config.turnCooldownMs}ms`));
-  console.log(chalk.green(`[화면유지] `) + chalk.white(`USB 화면 켜짐 유지 & 1.5초 주기 키퍼 가동`));
+  console.log(chalk.green(`[화면유지] `) + chalk.white(`USB 화면 켜짐 유지 & 30초 주기 키퍼 가동`));
   console.log(chalk.gray('종료하려면 언제든지 Ctrl + C를 누르세요.\n'));
 }
 
@@ -85,17 +96,25 @@ function logTurnAction(turn, partnerQuestion, replyText) {
 }
 
 /**
+ * 화면 설정 복원 및 임시 파일을 정리한 뒤 프로세스를 안전하게 종료하는 함수
+ * @param {string} exitMessage 종료 시 출력할 안내 메시지
+ */
+async function shutdownAndCleanup(exitMessage) {
+  isRunning = false;
+  stopScreenKeeper(); // 화면 유지 백그라운드 타이머 정지
+  await keepScreenOn(false); // 화면 켜짐 유지 해제 및 타임아웃 복원
+  cleanupTempAudio();
+  console.log(chalk.green(exitMessage));
+  process.exit(0);
+}
+
+/**
  * 정상 종료 및 자원 정리 핸들러를 등록하는 함수
  */
 function setupGracefulShutdown() {
   const handleExit = async () => {
     console.log(chalk.bold.magenta('\n\n🛑 사용자 요청으로 자동화 봇을 종료합니다.'));
-    isRunning = false;
-    stopScreenKeeper(); // 화면 유지 백그라운드 타이머 정지
-    await keepScreenOn(false); // 화면 켜짐 유지 해제 및 타임아웃 복원
-    cleanupTempAudio();
-    console.log(chalk.green('✔ 화면 설정 복원 및 임시 오디오 파일 정리 완료. 안녕히 가세요!'));
-    process.exit(0);
+    await shutdownAndCleanup('✔ 화면 설정 복원 및 임시 오디오 파일 정리 완료. 안녕히 가세요!');
   };
 
   process.on('SIGINT', handleExit);
@@ -109,14 +128,11 @@ function setupGracefulShutdown() {
 async function runAutomationLoop(actionCoords) {
   while (isRunning) {
     try {
-      // 화면이 꺼져있을 경우 즉시 깨우기
-      await wakeScreen();
-
       // 1. ADB로 화면을 인메모리 Base64로 캡처
       const base64Image = await captureScreenBase64();
 
-      // 2. Gemini Multimodal에 화면을 전달하여 분석
-      const analysisResult = await analyzeScreenAndGenerateReply(base64Image);
+      // 2. AI(Gemini 또는 NVIDIA)에 화면을 전달하여 분석
+      const analysisResult = await analyzeScreen(base64Image);
       const {
         ready_to_speak: readyToSpeak,
         input_mode: inputMode,
@@ -127,6 +143,17 @@ async function runAutomationLoop(actionCoords) {
 
       // 화면 상태 로깅
       logScreenStatus(currentStatus, readyToSpeak);
+
+      // 학습 완료('레슨 완료' / '계속하기' 버튼) 감지 시 봇 자동 정지
+      if (currentStatus === 'COMPLETED') {
+        console.log(
+          chalk.bold.green(
+            `\n🎉 [학습 완료] '레슨 완료 / 계속하기' 화면이 감지되어 자동화 봇을 멈춥니다. (총 ${turnCount}턴 완료)`
+          )
+        );
+        await shutdownAndCleanup('✔ 화면 설정 복원 및 임시 오디오 파일 정리 완료. 수고하셨습니다!');
+        break;
+      }
 
       // 녹음 상태(RECORDING) 멈춤 감지 및 자동 복구 로직 (이미 녹음 모드에서 3회 이상 멈출 경우)
       if (currentStatus === 'RECORDING' && !readyToSpeak) {
@@ -190,6 +217,9 @@ async function runAutomationLoop(actionCoords) {
         await waitDelay(config.pollIntervalMs);
       }
     } catch (error) {
+      if (!isRunning || error.message.includes('3221225786')) {
+        break;
+      }
       console.error(chalk.red.bold(`\n❌ 오류 발생: ${error.message}`));
       console.log(chalk.gray(`다시 시도하기 위해 ${config.pollIntervalMs}ms 동안 대기합니다...\n`));
       await waitDelay(config.pollIntervalMs);
@@ -211,10 +241,10 @@ async function main() {
     const deviceId = await checkDeviceConnection();
     const actionCoords = await getActionCoordinates();
 
-    // USB 연결 중 화면 꺼짐 방지 활성화, 30분 연장 및 1.5초 주기 키퍼 시작
+    // USB 연결 중 화면 꺼짐 방지 활성화, 30분 연장 및 30초 주기 키퍼 시작
     await keepScreenOn(true);
     await wakeScreen();
-    startScreenKeeper(1500);
+    startScreenKeeper(30000);
 
     printBanner(deviceId);
     console.log(chalk.cyan(`[버튼위치] `) + chalk.white(`X: ${actionCoords.x}, Y: ${actionCoords.y}`));

@@ -256,20 +256,21 @@ export async function wakeScreen() {
   const adbCmd = resolveAdbPath();
 
   try {
-    const wakeCmd = adbCmd.includes(' ') ? `"${adbCmd}" shell input keyevent 224` : `${adbCmd} shell input keyevent 224`;
-    const dismissCmd = adbCmd.includes(' ') ? `"${adbCmd}" shell wm dismiss-keyguard` : `${adbCmd} shell wm dismiss-keyguard`;
-    await execAsync(wakeCmd);
-    await execAsync(dismissCmd);
+    // adb 프로세스 오버헤드를 줄이기 위해 하나의 shell 명령어로 결합 실행
+    const combinedCmd = adbCmd.includes(' ')
+      ? `"${adbCmd}" shell "input keyevent 224 && wm dismiss-keyguard"`
+      : `${adbCmd} shell "input keyevent 224 && wm dismiss-keyguard"`;
+    await execAsync(combinedCmd);
   } catch (error) {
     console.warn(`[경고] 화면 깨우기 실패: ${error.message}`);
   }
 }
 
 /**
- * 매 N초마다 백그라운드에서 화면 깨우기 신호를 지속 전송하는 키퍼 시작 함수
+ * 매 N초마다 백그라운드에서 화면 깨우기 신호를 지속 전송하는 키퍼 시작 함수 (기본 30초)
  * @param {number} intervalMs 반복 간격 (밀리초)
  */
-export function startScreenKeeper(intervalMs = 2000) {
+export function startScreenKeeper(intervalMs = 30000) {
   if (screenKeeperIntervalId) return;
 
   screenKeeperIntervalId = setInterval(() => {

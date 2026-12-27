@@ -1,7 +1,11 @@
 import { EdgeTTS } from '@andresaya/edge-tts';
 import soundPlay from 'sound-play';
+import { exec } from 'child_process';
+import { promisify } from 'util';
 import fs from 'fs';
 import { config } from './config.js';
+
+const execAsync = promisify(exec);
 
 // TTS 최대 재시도 횟수 및 딜레이 상수
 const MAX_TTS_RETRY_COUNT = 3;
@@ -49,7 +53,18 @@ export async function synthesizeSpeech(text, targetFilePath = config.tempAudioPa
 }
 
 /**
+ * ffplay 프로세스를 사용하여 오디오 파일을 고속 재생하는 함수
+ * @param {string} audioFilePath 재생할 오디오 파일 경로
+ * @returns {Promise<void>}
+ */
+async function playWithFfplay(audioFilePath) {
+  const command = `ffplay -nodisp -autoexit -loglevel quiet "${audioFilePath}"`;
+  await execAsync(command);
+}
+
+/**
  * 오디오 파일을 재생하고 완료될 때까지 비동기로 대기하는 함수
+ * ffplay 고속 재생을 우선 시도하며, 실패 시 sound-play로 대체 재생합니다.
  * @param {string} audioFilePath 재생할 오디오 파일 경로
  * @returns {Promise<void>}
  */
@@ -59,10 +74,15 @@ export async function playAudio(audioFilePath = config.tempAudioPath) {
   }
 
   try {
-    // sound-play 패키지는 Windows에서 재생 완료 시 resolve되는 Promise를 반환합니다.
-    await soundPlay.play(audioFilePath);
-  } catch (error) {
-    throw new Error(`오디오 재생 실패 (${audioFilePath}): ${error.message}`);
+    // 1. ffplay 우선 시도 (낮은 레이턴시 및 프로세스별 볼륨 분리 가능)
+    await playWithFfplay(audioFilePath);
+  } catch (ffplayError) {
+    try {
+      // 2. ffplay 실패 시 기본 sound-play로 fallback
+      await soundPlay.play(audioFilePath);
+    } catch (soundPlayError) {
+      throw new Error(`오디오 재생 최종 실패 (${audioFilePath}): ${ffplayError.message} / ${soundPlayError.message}`);
+    }
   }
 }
 
